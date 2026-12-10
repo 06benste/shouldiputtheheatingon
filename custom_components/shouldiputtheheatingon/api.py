@@ -26,6 +26,9 @@ class HeatingApi:
         self._base = base_url.rstrip("/")
         self._token = token
 
+    def set_token(self, token: str) -> None:
+        self._token = token
+
     async def _request(self, method: str, path: str, json: dict | None = None) -> Any:
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
         try:

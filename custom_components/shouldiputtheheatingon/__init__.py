@@ -1,6 +1,7 @@
 """Share your heating status with shouldiputtheheatingon."""
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 import logging
 from statistics import mean
@@ -37,6 +38,7 @@ from .const import (
     CONF_CELL_I,
     CONF_CELL_J,
     CONF_CLIMATE,
+    CONF_DEVICE_ID,
     CONF_INDOOR,
     CONF_ON_MEANS,
     CONF_OUTDOOR,
@@ -120,6 +122,9 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def _async_update_listener(hass: HomeAssistant, entry: HeatingConfigEntry) -> None:
+    # Re-registering replaces the token in entry.data; that needs no reload.
+    if entry.options == entry.runtime_data.options:
+        return
     await hass.config_entries.async_reload(entry.entry_id)
 
 
@@ -132,7 +137,8 @@ class Reporter:
         self.api = api
         self.last_report: datetime | None = None
         self.last_heating_on: bool | None = None
-        self._auth_error_logged = False
+        self.options = dict(entry.options)
+        self._register_lock = asyncio.Lock()
         self._unknown_logged = False
         self._pending = None
 
@@ -252,25 +258,43 @@ class Reporter:
                 async_dispatcher_send(self.hass, signal_update(self.entry.entry_id))
             return
         self._unknown_logged = False
+        token = self.entry.data[CONF_TOKEN]
         try:
-            await self.api.report(payload)
+            try:
+                await self.api.report(payload)
+            except AuthError:
+                # The server has forgotten this home, e.g. its database was reset.
+                # Register again in the same area and resend.
+                await self._async_reregister(token)
+                await self.api.report(payload)
         except AuthError:
-            if not self._auth_error_logged:
-                _LOGGER.error(
-                    "The server no longer recognises this home. Delete and re-add the "
-                    "Should I put the heating on? integration to start sharing again"
-                )
-                self._auth_error_logged = True
-            return
+            return  # registered again but still rejected: try again next time
         except RateLimited:
             return
         except ApiError as err:
             _LOGGER.warning("Couldn't send heating status: %s", err)
             return
-        self._auth_error_logged = False
         self.last_report = dt_util.utcnow()
         self.last_heating_on = payload["heating_on"]
         async_dispatcher_send(self.hass, signal_update(self.entry.entry_id))
+
+    async def _async_reregister(self, rejected_token: str) -> None:
+        """Get a new token from the server and save it. Raises ApiError on failure."""
+        async with self._register_lock:
+            if self.entry.data[CONF_TOKEN] != rejected_token:
+                return  # another report already registered again
+            await self._async_register()
+
+    async def _async_register(self) -> None:
+        data = self.entry.data
+        reg = await self.api.register(data[CONF_CELL_I], data[CONF_CELL_J])
+        self.api.set_token(reg["token"])
+        self.hass.config_entries.async_update_entry(
+            self.entry,
+            data={**data, CONF_TOKEN: reg["token"], CONF_DEVICE_ID: reg["device_id"]},
+            unique_id=reg["device_id"],
+        )
+        _LOGGER.info("The server had forgotten this home, so it has been registered again")
 
     @callback
     def async_state_changed(self, event: Event[EventStateChangedData]) -> None:

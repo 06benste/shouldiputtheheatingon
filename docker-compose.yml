@@ -6,7 +6,9 @@ services:
       - "8000"
     environment:
       DATABASE_URL: postgresql+psycopg://heating:heating@db/heating
-      CLIENT_IP_HEADER: ""
+      # Cloudflare sets this to the visitor's real IP. Only trust it while the app is
+      # reachable solely through Cloudflare (it is: no ports are published).
+      CLIENT_IP_HEADER: cf-connecting-ip
       MIN_HOMES_PER_CELL: "1"
     depends_on:
       - db
